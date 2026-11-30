@@ -136,3 +136,40 @@
   .rc-toolbar { gap: 5px; } .rc-toolbar button { padding: 6px 7px; font-size: 11px; }
   .rc-saved-heading { flex-wrap: wrap; } .rc-saved-heading span { display: none; } .rc-saved-views { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+/* 石面显示：实拍 / 拓片 / 分色 */
+.rc-surface { padding: 2px; }
+.rc-surface button { height: 24px; padding: 0 10px; font-size: 12px; }
+.rc-surface button:disabled { opacity: .45; cursor: not-allowed; }
+/* 李安敦的计算机复原：五步对照，一格一句 */
+.rc-li { margin: 0 0 10px; padding: 12px 14px 14px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--bg-1); }
+.rc-li header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.rc-li header b { font: 500 14px/1.4 var(--font-serif); letter-spacing: 1px; }
+.rc-li header small { color: var(--text-3); font-size: 11px; }
+.rc-li header a { margin-left: auto; display: inline-flex; align-items: center; gap: 3px; font-size: 12px; }
+.rc-li ol { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; counter-reset: step; }
+.rc-li li { position: relative; display: flex; flex-direction: column; gap: 5px; padding: 9px 10px 10px; border-radius: 6px; background: var(--bg-2); counter-increment: step; }
+.rc-li h3 { margin: 0; font-size: 12.5px; font-weight: 600; }
+.rc-li h3::before { content: counter(step, decimal-leading-zero); margin-right: 6px; color: var(--accent); font: 400 10.5px var(--font-sans); font-variant-numeric: tabular-nums; }
+.rc-li p { display: flex; gap: 6px; margin: 0; font-size: 11.5px; line-height: 1.55; }
+.rc-li p span { flex-shrink: 0; width: 16px; height: 16px; margin-top: 1px; display: grid; place-items: center; border-radius: 3px; font-size: 10px; }
+.rc-li-then { color: var(--text-3); }
+.rc-li-then span { border: 1px solid var(--line-2); }
+.rc-li-now { color: var(--text); }
+.rc-li-now span { background: var(--accent-soft); color: var(--accent); }
+.rc-li-action { align-self: flex-start; margin-top: auto; display: inline-flex; align-items: center; gap: 3px; padding: 4px 9px; border: 1px solid var(--accent-soft); border-radius: 4px; background: none; color: var(--accent); font-size: 11.5px; }
+.rc-li-action:hover { background: var(--accent-soft); }
+.rc-li-toggle { margin-left: auto; }
+.rc-li-toggle + .rc-info-toggle { margin-left: 0; }
+@media (max-width: 1100px) { .rc-li ol { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 640px) { .rc-li ol { grid-template-columns: minmax(0, 1fr); } }
+/* 补全：勾选框与构件清单 */
+.rc-complete { padding: 3px 9px; border: 1px solid #e8912e; border-radius: 5px; color: #e8912e; }
+.rc-complete::before { content: ""; width: 9px; height: 9px; border-radius: 2px; background: #e8912e; border: 1px solid #b34700; margin-right: 2px; }
+.rc-complete span { font-size: 10.5px; color: var(--text-3); margin-left: 2px; }
+.rc-fills { margin: 18px 0 0; padding-top: 14px; border-top: 1px solid var(--line); }
+.rc-fills details { border-bottom: 1px dashed var(--line); padding: 6px 0; font-size: 12px; }
+.rc-fills summary { cursor: pointer; display: flex; align-items: center; gap: 7px; color: var(--text); list-style: none; }
+.rc-fills summary::-webkit-details-marker { display: none; }
+.rc-fills summary i { width: 9px; height: 9px; border: 1px solid #b34700; background: #e8912e; border-radius: 2px; flex-shrink: 0; }
+.rc-fills details p { margin: 6px 0 2px 16px !important; font-size: 11px !important; }
+.rc-station { height: 30px; max-width: 190px; padding: 0 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg-2); color: var(--text-2); font-size: 12px; }
