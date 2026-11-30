@@ -18,6 +18,19 @@ _lock = threading.Lock()
 _lifetime = 8 * 3600
 _failures: dict[str, tuple[int, float]] = {}   # client -> (consecutive failures, locked until)
 _max_failures, _lockout = 5, 60
+DEFAULT_PASSWORD = '123456'   # 仅本机试用；监听局域网时不接受
+LAN_MIN_PASSWORD = 8          # tools/launch_unified.py 启动局域网模式时使用同一规则
+LOOPBACK = frozenset({'127.0.0.1', '::1', 'localhost'})
+
+
+def password_problem() -> str:
+    """Return why the configured password cannot be used for login, or ''."""
+    expected = os.environ.get('WSC_WORKSPACE_PASSWORD', DEFAULT_PASSWORD)
+    if not expected:
+        return '未设置工作台口令（环境变量 WSC_WORKSPACE_PASSWORD 为空），已禁止登录'
+    if settings.host not in LOOPBACK and len(expected) < LAN_MIN_PASSWORD:
+        return f'局域网模式须设置不少于 {LAN_MIN_PASSWORD} 位的工作台口令（环境变量 WSC_WORKSPACE_PASSWORD），已禁止登录'
+    return ''
 
 
 def same_origin(request: Request):
@@ -47,18 +60,32 @@ _PUBLIC_POSTS = frozenset({
     '/api/creative/stamps', '/api/creative/prints',
 })
 
+# Reads that only the workspace uses: whole source files, service configuration,
+# machine status and routes that start model work. Public pages never call them,
+# so visitors on the venue network cannot download originals or wake the GPU.
+_PRIVATE_GETS = frozenset({
+    '/api/library/documents/{doc_id}/file', '/api/library/ocr/status',
+    '/files/library/{name:path}', '/files/books/{bid}/{name:path}',
+    '/api/archive/llm/settings', '/api/tools/segment/status',
+    '/api/assets/{asset_id}/preprocessed',
+    '/api/stones/{stone_id}/structure/skeleton', '/api/annotations/{anno_id}/parent-suggestions',
+})
+
 
 def protect_workspace_writes(request: Request):
-    """New write routes are private unless explicitly part of a visitor workflow.
+    """Writes are private unless explicitly part of a visitor workflow; reads are
+    public unless listed in _PRIVATE_GETS (or guarded by their own router).
 
     Match the resolved route template, not a URL prefix: creative/admin and
     similarly named routes must not inherit the public creation exemption.
     Public handlers retain their own same-origin and owner-cookie checks.
     """
+    route_path = getattr(request.scope.get('route'), 'path', None)
     if request.method in {'GET', 'HEAD', 'OPTIONS'}:
+        if request.method != 'OPTIONS' and route_path in _PRIVATE_GETS:
+            require_workspace(request)
         return
-    route = request.scope.get('route')
-    if request.method == 'POST' and getattr(route, 'path', None) in _PUBLIC_POSTS:
+    if request.method == 'POST' and route_path in _PUBLIC_POSTS:
         return
     require_workspace(request)
 
@@ -71,7 +98,9 @@ class Login(BaseModel):
 @router.post('/login')
 def login(body: Login, request: Request, response: Response):
     same_origin(request)
-    expected = os.environ.get('WSC_WORKSPACE_PASSWORD', '123456')
+    if problem := password_problem():
+        raise HTTPException(503, problem)
+    expected = os.environ.get('WSC_WORKSPACE_PASSWORD', DEFAULT_PASSWORD)
     client = request.client.host if request.client else ''
     now = time.monotonic()
     # Check, compare and count under one lock so parallel guesses cannot bypass the limit.

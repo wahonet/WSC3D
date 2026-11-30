@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
 
 from sqlalchemy import create_engine, event
@@ -27,6 +28,19 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 def _constraints(dbapi_connection, _):
     dbapi_connection.execute("PRAGMA foreign_keys=ON")
     dbapi_connection.execute("PRAGMA busy_timeout=10000")
+    # WAL: long reads (index builds, statistics) no longer block commits. The mode is
+    # stored in the file; checkpoint() folds the log back into stonelab.db at shutdown.
+    try:
+        dbapi_connection.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:   # another process holds the file; it switches on a later connection
+        pass
+
+
+def checkpoint() -> None:
+    """Write the WAL back into the main file so a stopped project copies as one stonelab.db."""
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+    engine.dispose()
 
 
 class Base(DeclarativeBase):

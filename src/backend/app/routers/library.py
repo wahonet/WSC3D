@@ -143,6 +143,9 @@ def page_annotations(p: Page = Depends(get_page), db: Session = Depends(get_db))
 
 @router.get("/pages/{page_id}/image", summary="页图（默认浏览 DPI；dpi=300 为 OCR 输入页图）")
 def page_image(p: Page = Depends(get_page), dpi: int = Query(0, ge=0, le=600)):
+    # Each DPI is rendered and cached separately; arbitrary values would let anyone fill the disk.
+    if dpi not in (0, settings.view_dpi, settings.ocr_dpi):
+        raise HTTPException(422, f"dpi 只能为 {settings.view_dpi} 或 {settings.ocr_dpi}")
     dpi = dpi or settings.view_dpi
     fmt = "png" if dpi >= settings.ocr_dpi else "jpg"
     path = library.render_page_image(p.document, p.page_no, dpi, fmt)

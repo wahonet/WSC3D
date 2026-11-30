@@ -65,12 +65,15 @@ def rerank(query: str, rows: list[dict], limit: int = 32) -> list[dict]:
     pairs, owners = [], []
     from .embedding_passages import split_document
     model = reranker()
-    for index, row in enumerate(shortlist):
-        windows = split_document(row['title'], row['text'], model.tokenizer, 900)
-        query_terms = tokens(query)
-        windows.sort(key=lambda value: -sum(term in value for term in query_terms))
-        for window in windows[:3]:
-            pairs.append(window); owners.append(index)
+    query_terms = tokens(query)
+    # The fast tokenizer is not thread-safe ("Already borrowed"): split under the same
+    # lock as predict, since concurrent searches share this model.
+    with _lock:
+        for index, row in enumerate(shortlist):
+            windows = split_document(row['title'], row['text'], model.tokenizer, 900)
+            windows.sort(key=lambda value: -sum(term in value for term in query_terms))
+            for window in windows[:3]:
+                pairs.append(window); owners.append(index)
     scores = _scores(query, tuple(pairs))
     best = {}
     for owner, score in zip(owners, scores):

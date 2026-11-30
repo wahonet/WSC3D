@@ -30,9 +30,11 @@ def stop_runtime(request: Request):
 
 
 @router.get("/health", response_model=HealthOut, summary="健康检查")
-def health():
+def health(request: Request):
+    # The launcher compares assets_root to find its own workspace; other devices need no local paths.
+    local = request.client is not None and request.client.host in {'127.0.0.1', '::1'}
     return HealthOut(ok=True, app=APP_NAME.lower(), version=APP_VERSION, db="sqlite",
-                     assets_root=str(settings.assets_root))
+                     assets_root=str(settings.assets_root) if local else "")
 
 
 @router.get("/stats", response_model=StatsOut, summary="全库统计（首页仪表）")

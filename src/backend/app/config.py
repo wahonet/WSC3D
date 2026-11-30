@@ -88,6 +88,8 @@ class Settings:
     host: str = os.environ.get('STONELAB_HOST', '127.0.0.1')
     port: int = _env_int('STONELAB_PORT', int(UNIFIED.get('port', 8030)))
     cors_origins: list[str] = field(default_factory=lambda: _env_list('STONELAB_CORS', ['http://127.0.0.1:5173', 'http://localhost:5173']))
+    # IP addresses, localhost, this computer's name and the venue address are always accepted as Host.
+    allowed_hosts: list[str] = field(default_factory=lambda: _env_list('STONELAB_ALLOWED_HOSTS', []))
     preview_long_edge: int = _env_int('STONELAB_PREVIEW_EDGE', 2560)
     preview_quality: int = 86
     thumb_long_edge: int = _env_int('STONELAB_THUMB_EDGE', 320)

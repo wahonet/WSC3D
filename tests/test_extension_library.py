@@ -1,6 +1,8 @@
 """扩展文献登记、检索隔离与重新 OCR 的回归测试，只使用临时资料。"""
+from contextlib import closing
 from dataclasses import replace
 import json
+import sqlite3
 from pathlib import Path
 import sys
 import tempfile
@@ -97,6 +99,37 @@ class ExtensionLibraryTests(unittest.TestCase):
         self.assertEqual(migrate(engine), [])
         with engine.connect() as db:
             self.assertEqual(tuple(db.execute(text('SELECT collection,book_id FROM documents')).one()), ('core', ''))
+        engine.dispose()
+
+    def test_unified_steps_run_once_after_a_backup_and_roll_back_on_failure(self):
+        from app import migrations
+        path = self.root / 'data/stonelab.db'; path.parent.mkdir(parents=True)
+        engine = create_engine(f'sqlite:///{path.as_posix()}')
+        with engine.begin() as db:
+            db.execute(text("CREATE TABLE documents (id INTEGER PRIMARY KEY, collection VARCHAR(16), book_id VARCHAR(64), title TEXT)"))
+            db.execute(text('CREATE TABLE stones (id TEXT, code TEXT)'))
+            db.execute(text('CREATE TABLE unified_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL, report JSON NOT NULL)'))
+            db.execute(text("INSERT INTO documents VALUES (1, 'core', '', 'old')"))
+        self.assertEqual(migrate(engine), [])
+        self.assertFalse((path.parent / 'backups').exists())   # nothing pending, no backup
+        failing = [('2026-11-broken', 'broken', ["UPDATE documents SET title='half'", 'UPDATE missing_table SET x=1'])]
+        with patch.object(migrations, 'UNIFIED_STEPS', failing), self.assertRaises(Exception):
+            migrate(engine)
+        with engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT title FROM documents')).scalar(), 'old')
+            self.assertEqual(db.execute(text('SELECT count(*) FROM unified_migrations')).scalar(), 0)
+        steps = [('2026-11-title', 'retitle', ["UPDATE documents SET title='new'"])]
+        with patch.object(migrations, 'UNIFIED_STEPS', steps):
+            self.assertEqual(migrate(engine), ['retitle x1'])
+            self.assertEqual(migrate(engine), [])
+        with engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT title FROM documents')).scalar(), 'new')
+            report = json.loads(db.execute(text("SELECT report FROM unified_migrations WHERE id='2026-11-title'")).scalar())
+            self.assertEqual(report['rows'], 1)
+        backups = sorted((path.parent / 'backups').glob('pre-migrate-*.db'))
+        self.assertTrue(backups)
+        with closing(sqlite3.connect(backups[-1])) as copy:   # taken before the step changed anything
+            self.assertEqual(copy.execute('SELECT title FROM documents').fetchone()[0], 'old')
         engine.dispose()
 
     def test_script_uses_bibliographic_type_not_year_alone(self):

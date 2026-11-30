@@ -1,13 +1,14 @@
-"""Resumable project storage cleanup (2026-10-04 plan, tiers 1-6; tier7 added 2026-10-10).
+"""Resumable project storage cleanup (2026-10-04 plan, tiers 1-6; tier7 added 2026-10-10; tiers 8-11 2026-10-11).
 
 Every tier re-plans from the current disk state, so an interrupted tier can be
 re-run safely. Plans, deleted-file lists and progress are written to
-data/reports/storage-cleanup-20261004/ (see RUNBOOK.md there).
+data/reports/storage-cleanup-20261004/ (see tools/storage_cleanup.md).
 
     python tools/storage_cleanup.py status
     python tools/storage_cleanup.py tier1|tier2|tier3|tier4|tier5|tier6|tier7
-    python tools/storage_cleanup.py rollback-tier2
-Stop the platform before tier2 / rollback-tier2.
+    python tools/storage_cleanup.py tier8|tier9|tier10|tier11 [--dry-run]
+    python tools/storage_cleanup.py rollback-tier2|unpack-tier8|unpack-tier9|unpack-tier10|unlink-tier11
+Stop the platform before tier2 / rollback-tier2 / tier11 / unlink-tier11.
 """
 from __future__ import annotations
 
@@ -410,11 +411,303 @@ def tier6():
     return rows
 
 
+# ---------- tiers 8-10: verified, restorable archives ----------
+
+ARCHIVES = REPORT / 'archives.json'
+SCRATCH = ('output', 'homepage-mockups')
+
+
+def read_archives() -> dict:
+    return json.loads(ARCHIVES.read_text(encoding='utf-8')) if ARCHIVES.is_file() else {}
+
+
+def write_archives(data: dict) -> None:
+    temporary = ARCHIVES.with_name('archives-' + uuid.uuid4().hex + '.tmp')
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    os.replace(temporary, ARCHIVES)
+
+
+def next_zip(folder: Path, stem: str) -> Path:
+    number = 1
+    while (folder / f'{stem}-{number}.zip').exists():
+        number += 1
+    return folder / f'{stem}-{number}.zip'
+
+
+def prune_empty(folders, stop: Path):
+    """Remove directories emptied by packing, deepest first, never above `stop`."""
+    for folder in sorted({Path(f) for f in folders}, key=lambda p: len(p.parts), reverse=True):
+        while folder != stop and stop in folder.parents:
+            try:
+                os.rmdir(long(folder))
+            except OSError:
+                break
+            folder = folder.parent
+
+
+def pack_verified(tier, base: Path, files, final: Path):
+    """ZIP base-relative files with SHA256, size and mtime per member; loose copies go only after read-back matches."""
+    final.parent.mkdir(parents=True, exist_ok=True)
+    partial = final.with_name(final.name + '.part')
+    partial.unlink(missing_ok=True)
+    members = []
+    with zipfile.ZipFile(partial, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as archive:
+        for path in files:
+            stat = os.stat(long(path))
+            data = Path(long(path)).read_bytes()
+            member = path.relative_to(base).as_posix()
+            members.append({'member': member, 'sha256': hashlib.sha256(data).hexdigest(),
+                            'bytes': len(data), 'mtime_ns': stat.st_mtime_ns})
+            archive.writestr(zipfile.ZipInfo.from_file(long(path), member), data,
+                             compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+    with zipfile.ZipFile(partial) as archive:
+        for row in members:
+            if hashlib.sha256(archive.read(row['member'])).hexdigest() != row['sha256']:
+                raise RuntimeError(f"Zip verification failed: {row['member']}")
+    os.replace(partial, final)
+    listing = f"{tier}-{final.stem}-members.jsonl"
+    write_list(listing, members)
+    index = read_archives()
+    index.setdefault(tier, []).append({'zip': final.relative_to(ROOT).as_posix(), 'base': base.relative_to(ROOT).as_posix(),
+                                       'members': listing, 'files': len(members), 'created_at': now()})
+    write_archives(index)
+    freed = 0
+    for path, row in zip(files, members):
+        stat = os.stat(long(path))
+        if (stat.st_size, stat.st_mtime_ns) != (row['bytes'], row['mtime_ns']):
+            raise RuntimeError(f'File changed while packing: {path}')
+        freed += unlink(path)
+    prune_empty((p.parent for p in files), base)
+    result = {'zip': final.relative_to(ROOT).as_posix(), 'files': len(members), 'freed_bytes': freed,
+              'zip_bytes': final.stat().st_size}
+    log(f'{tier}-packed', **result)
+    return result
+
+
+def unpack(tier):
+    """Restore every member byte-for-byte with its mtime; an existing different file stops the restore."""
+    index = read_archives()
+    restored = []
+    for entry in index.get(tier, []):
+        if entry.get('restored_at'):
+            continue
+        archive_path, base = ROOT / entry['zip'], ROOT / entry['base']
+        rows = [json.loads(line) for line in (REPORT / entry['members']).read_text(encoding='utf-8').splitlines() if line]
+        with zipfile.ZipFile(archive_path) as archive:
+            for row in rows:
+                target = base / row['member']
+                data = archive.read(row['member'])
+                if hashlib.sha256(data).hexdigest() != row['sha256']:
+                    raise RuntimeError(f"Archived member corrupt: {row['member']}")
+                if os.path.exists(long(target)):
+                    if sha256(target) != row['sha256']:
+                        raise RuntimeError(f'A different file already exists: {target}')
+                    continue
+                os.makedirs(long(target.parent), exist_ok=True)
+                temporary = target.with_name(target.name + '.' + uuid.uuid4().hex + '.restore-tmp')
+                Path(long(temporary)).write_bytes(data)
+                os.utime(long(temporary), ns=(row['mtime_ns'], row['mtime_ns']))
+                os.replace(long(temporary), long(target))
+        unlink(archive_path)
+        entry['restored_at'] = now()
+        write_archives(index)
+        restored.append({'zip': entry['zip'], 'files': len(rows)})
+        log(f'unpack-{tier}-restored', **restored[-1])
+    return {'restored': restored}
+
+
+def tier8_plan():
+    """Per-object frame proofs and accepted selections; the database holds their published content."""
+    plan = {}
+    for run in RUNS:
+        folder = RESEARCH / run
+        if folder.is_dir():
+            files = sorted(p for p in files_under(folder)
+                           if p.suffix.lower() == '.json' and p.parent.name in ('frames', 'accepted'))
+            if files:
+                plan[run] = files
+    return plan
+
+
+def tier9_plan():
+    """multiversion triage/alignment/foreground proposals that nothing references."""
+    refs = db_references() | committed_proposals() | markdown_links()
+    run = 'multiversion-20261002'
+    files, kept = [], []
+    for name in ('native-triage', 'alignment-proposals', 'foreground-proposals'):
+        for path in sorted(files_under(RESEARCH / run / name)):
+            (kept if key(path) in refs else files).append(path)
+    return {run: files} if files else {}, kept
+
+
+def tier10_plan():
+    caches = []
+    for top in ('src', 'tools', 'tests'):
+        for dirpath, dirnames, _ in os.walk(ROOT / top):
+            dirnames[:] = [d for d in dirnames if d != 'node_modules']
+            caches += [Path(dirpath) / d for d in dirnames if d in ('__pycache__', '.pytest_cache')]
+    caches += [p for p in (ROOT / '.pytest_cache',) if p.exists()]
+    roots = [p for p in sorted((ROOT / 'tmp').iterdir()) if p.name not in TMP_KEEP] + \
+            [ROOT / name for name in SCRATCH if (ROOT / name).exists()]
+    scratch = sorted(f for root in roots for f in ([root] if root.is_file() else files_under(root)))
+    return caches, roots, scratch
+
+
+def summarize(files):
+    return {'files': len(files), 'bytes': sum(os.path.getsize(long(p)) for p in files)}
+
+
+def tier8(dry_run=False):
+    plan = tier8_plan()
+    if dry_run:
+        return {run: summarize(files) for run, files in plan.items()}
+    return {run: pack_verified('tier8', RESEARCH / run, files, next_zip(RESEARCH / run, 'object-records'))
+            for run, files in plan.items()}
+
+
+def tier9(dry_run=False):
+    plan, kept = tier9_plan()
+    for path in kept:
+        log('tier9-kept-referenced', path=path.relative_to(ROOT).as_posix())
+    if dry_run:
+        return {**{run: summarize(files) for run, files in plan.items()}, 'kept_referenced': len(kept)}
+    return {run: pack_verified('tier9', RESEARCH / run, files, next_zip(RESEARCH / run, 'proposal-dirs-unreferenced'))
+            for run, files in plan.items()}
+
+
+def tier10(dry_run=False):
+    """Regenerable caches are removed; scratch folders are archived, not deleted."""
+    caches, roots, scratch = tier10_plan()
+    if dry_run:
+        return {'caches': [p.relative_to(ROOT).as_posix() for p in caches],
+                'scratch_roots': [p.relative_to(ROOT).as_posix() for p in roots], 'scratch': summarize(scratch)}
+    rows = []
+    for cache in caches:
+        count, size = remove_tree(cache)
+        rows.append({'path': cache.relative_to(ROOT).as_posix(), 'files': count, 'bytes': size})
+    if rows:  # a re-run must not blank the first run's list
+        write_list('tier10-caches-removed.jsonl', rows)
+    result = {'caches_removed': {'files': sum(r['files'] for r in rows), 'bytes': sum(r['bytes'] for r in rows)}}
+    if scratch:
+        result['scratch'] = pack_verified('tier10', ROOT, scratch, next_zip(ROOT / 'data/archive', 'workspace-scratch'))
+    for root in roots:
+        if root.is_dir() and not any(files_under(root)):
+            try:
+                shutil.rmtree(long(root))
+            except OSError as error:  # an Explorer/editor window may hold the empty folder open
+                log('tier10-empty-folder-kept', path=root.relative_to(ROOT).as_posix(), reason=str(error))
+    return result
+
+
+# ---------- tier 11: NTFS hardlinks for byte-identical files in immutable zones ----------
+
+# Originals are immutable by design and research runs are closed. Authoring, scenes, creative and
+# tools folders are excluded: their tools rewrite images in place, which would alter a linked original.
+LINK_ZONES = (('resources/stones/', 'resources/related-objects/'), ('resources/authoring/research/',))
+LINK_SUFFIXES = {'.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp', '.bmp', '.pdf', '.mp4', '.glb', '.obj', '.ply'}
+MIN_LINK_BYTES = 64 * 1024
+
+
+def zone(rel: str):
+    return next((i for i, prefixes in enumerate(LINK_ZONES) if rel.startswith(prefixes)), None)
+
+
+def tier11_plan():
+    by_size = {}
+    for top in ('resources/stones', 'resources/related-objects', 'resources/authoring/research'):
+        for path in files_under(ROOT / top):
+            if path.suffix.lower() in LINK_SUFFIXES and '/versions/' not in path.as_posix():
+                size = os.path.getsize(long(path))
+                if size >= MIN_LINK_BYTES:
+                    by_size.setdefault(size, []).append(path)
+    groups, excluded = {}, 0
+    for size, paths in by_size.items():
+        if len(paths) < 2:
+            continue
+        for path in paths:
+            groups.setdefault((size, sha256(path)), []).append(path)
+    plan = []
+    for (size, digest), paths in groups.items():
+        if len(paths) < 2:
+            continue
+        rels = [p.relative_to(ROOT).as_posix() for p in paths]
+        if len({zone(r) for r in rels}) != 1:
+            excluded += 1
+            continue
+        paths = sorted(paths, key=lambda p: (not p.relative_to(ROOT).as_posix().startswith('resources/stones/'), len(str(p)), str(p)))
+        canonical, inode = paths[0], os.stat(long(paths[0])).st_ino
+        for path in paths[1:]:
+            if os.stat(long(path)).st_ino != inode:
+                plan.append({'path': path.relative_to(ROOT).as_posix(), 'canonical': canonical.relative_to(ROOT).as_posix(),
+                             'sha256': digest, 'bytes': size})
+    return plan, excluded
+
+
+def tier11(dry_run=False):
+    if dry_run:
+        plan, excluded = tier11_plan()
+        return {'links': len(plan), 'bytes': sum(r['bytes'] for r in plan), 'groups_spanning_zones_skipped': excluded}
+    with workspace_lock(ROOT / 'data'):
+        plan, excluded = tier11_plan()
+        done, freed, skipped = [], 0, []
+        record = (REPORT / 'tier11-linked.jsonl').open('a', encoding='utf-8')
+        try:
+            for row in plan:
+                path, canonical = ROOT / row['path'], ROOT / row['canonical']
+                stat = os.stat(long(path))
+                if sha256(path) != row['sha256'] or sha256(canonical) != row['sha256']:
+                    skipped.append({**row, 'reason': 'content changed'}); continue
+                temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.link-tmp')
+                try:
+                    os.link(long(canonical), long(temporary))
+                    os.replace(long(temporary), long(path))
+                except OSError as error:
+                    Path(long(temporary)).unlink(missing_ok=True)
+                    skipped.append({**row, 'reason': str(error)}); continue
+                entry = {**row, 'mtime_ns': stat.st_mtime_ns}
+                record.write(json.dumps(entry, ensure_ascii=False) + '\n'); record.flush()
+                done.append(entry); freed += row['bytes']
+        finally:
+            record.close()
+        write_list('tier11-skipped.jsonl', skipped)
+        return {'linked': len(done), 'freed_bytes': freed, 'skipped': len(skipped), 'groups_spanning_zones_skipped': excluded}
+
+
+def unlink_tier11():
+    """Give every linked path its own copy again, with its original mtime."""
+    with workspace_lock(ROOT / 'data'):
+        rows = [json.loads(line) for line in (REPORT / 'tier11-linked.jsonl').read_text(encoding='utf-8').splitlines() if line]
+        restored = 0
+        for row in rows:
+            path, canonical = ROOT / row['path'], ROOT / row['canonical']
+            if not path.exists() or os.stat(long(path)).st_ino != os.stat(long(canonical)).st_ino:
+                continue
+            temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.restore-tmp')
+            shutil.copyfile(long(canonical), long(temporary))
+            if sha256(temporary) != row['sha256']:
+                temporary.unlink(); raise RuntimeError(f"Restore digest mismatch: {row['path']}")
+            os.utime(long(temporary), ns=(row['mtime_ns'], row['mtime_ns']))
+            os.replace(long(temporary), long(path))
+            restored += 1
+        (REPORT / 'tier11-linked.jsonl').rename(REPORT / f'tier11-linked-undone-{uuid.uuid4().hex[:8]}.jsonl')
+        return {'separated': restored}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=['status', 'tier1', 'tier2', 'tier3', 'tier4', 'tier5', 'tier6', 'tier7', 'rollback-tier2'])
-    command = parser.parse_args().command
+    parser.add_argument('command', choices=['status', 'tier1', 'tier2', 'tier3', 'tier4', 'tier5', 'tier6', 'tier7',
+                                            'tier8', 'tier9', 'tier10', 'tier11', 'rollback-tier2',
+                                            'unpack-tier8', 'unpack-tier9', 'unpack-tier10', 'unlink-tier11'])
+    parser.add_argument('--dry-run', action='store_true', help='tier8-11: print the plan without changing anything')
+    args = parser.parse_args()
+    command = args.command
     REPORT.mkdir(parents=True, exist_ok=True)
+    staged = {'tier8': tier8, 'tier9': tier9, 'tier10': tier10, 'tier11': tier11}
+    if args.dry_run:
+        if command not in staged:
+            parser.error('--dry-run applies to tier8-11')
+        print(json.dumps(staged[command](dry_run=True), ensure_ascii=False, indent=2))
+        return
     if command == 'status':
         count, size = measure()
         print(json.dumps({'project_files': count, 'project_gib': round(size / 1024 ** 3, 2)}, ensure_ascii=False))
@@ -428,7 +721,9 @@ def main():
         tier3_rows, tier4_rows = research_images()
         result = delete_listed(command, tier3_rows if command == 'tier3' else tier4_rows)
     else:
-        result = {'tier1': tier1, 'tier2': tier2, 'tier5': tier5, 'tier6': tier6, 'tier7': tier7, 'rollback-tier2': rollback_tier2}[command]()
+        result = {'tier1': tier1, 'tier2': tier2, 'tier5': tier5, 'tier6': tier6, 'tier7': tier7, 'rollback-tier2': rollback_tier2,
+                  **staged, 'unpack-tier8': lambda: unpack('tier8'), 'unpack-tier9': lambda: unpack('tier9'),
+                  'unpack-tier10': lambda: unpack('tier10'), 'unlink-tier11': unlink_tier11}[command]()
     after = measure()
     summary = {'after_files': after[0], 'after_bytes': after[1],
                'files_reduced': before[0] - after[0], 'gib_reduced': round((before[1] - after[1]) / 1024 ** 3, 2)}

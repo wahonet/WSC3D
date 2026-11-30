@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..config import settings, model_path
-from .process_tree import line_reader
+from .process_tree import start_worker
 
 log = logging.getLogger("stonelab.segment")
 
@@ -42,6 +42,7 @@ SAM31_WEIGHT = _find_sam31()
 ENGINES = ("mobilesam", "sam3", "sam3.1")
 TEXT_ENGINES = ("sam3", "sam3.1")
 SEGMENT_TIMEOUT = 180     # 工作进程启动、单次加载或分割的无响应上限（秒）
+GPU_WAIT = 30             # 交互分割等待显卡的上限（秒）；OCR 批处理占用时直接提示，不让请求挂起
 
 _lock = threading.RLock()
 _proc: Optional[subprocess.Popen] = None
@@ -61,37 +62,43 @@ def _alive() -> bool:
     return _proc is not None and _proc.poll() is None
 
 
+def _worker_lost(detail: str) -> None:
+    """The worker exited: every engine it had loaded is gone with it. Caller holds _lock."""
+    global _proc
+    log.warning("sam worker lost: %s", detail)
+    old, _proc = _proc, None
+    if old is not None:
+        try:   # it may still be exiting; never leave it holding GPU memory
+            from .process_tree import stop_worker
+            stop_worker(old)
+        except Exception:
+            log.exception("stopping lost sam worker failed")
+    for e in ENGINES:
+        _engine_state[e] = {"status": "idle", "detail": detail}
+
+
 def _ensure_worker() -> Optional[str]:
     """确保工作进程在跑；返回错误信息或 None。调用方须持有 _lock。"""
     global _proc, _lines, _boot_info
     if _alive():
         return None
+    if _proc is not None:
+        # A restarted worker has no engines loaded; show that instead of a stale "ready".
+        _worker_lost(f"分割工作进程意外退出（exit={_proc.poll()}），请重新加载引擎")
     py = worker_python()
     if py is None:
         return ("找不到分割工作环境（需含 CUDA torch、sam3、mobile_sam 的 Python）。"
                 "请设置环境变量 STONELAB_SAM_PYTHON 指向该解释器")
+    command = [py, "-X", "utf8", str(WORKER_SCRIPT), "--mobilesam", str(MOBILESAM_WEIGHT),
+               "--sam3", str(SAM3_WEIGHT), "--sam31", str(SAM31_WEIGHT or "")]
     try:
-        logf = settings.worker_log.open("a", encoding="utf-8")
-        _proc = subprocess.Popen(
-            [py, "-X", "utf8", str(WORKER_SCRIPT),
-             "--mobilesam", str(MOBILESAM_WEIGHT),
-             "--sam3", str(SAM3_WEIGHT),
-             "--sam31", str(SAM31_WEIGHT or "")],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logf,
-            text=True, encoding="utf-8", bufsize=1,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        _lines = line_reader(_proc)
-        line = _lines.get(timeout=SEGMENT_TIMEOUT)
-        _boot_info = json.loads(line) if line.strip() else {}
-        log.info("sam worker started pid=%s gpu=%s", _proc.pid, _boot_info.get("gpu"))
-        return None
-    except queue.Empty:
-        shutdown_worker()
-        return f"工作进程启动超过 {SEGMENT_TIMEOUT} 秒无响应，已停止，详见 {settings.worker_log.name}"
+        _proc, _lines, _boot_info = start_worker(command, settings.worker_log, SEGMENT_TIMEOUT)
+    except TimeoutError as e:
+        return f"分割工作进程{e}，详见 {settings.worker_log.name}"
     except Exception as e:
-        _proc = None
-        return f"工作进程启动失败：{type(e).__name__}: {e}"
+        return f"工作进程启动失败：{type(e).__name__}: {e}，详见 {settings.worker_log.name}"
+    log.info("sam worker started pid=%s gpu=%s", _proc.pid, _boot_info.get("gpu"))
+    return None
 
 
 def _request(payload: dict) -> dict:
@@ -105,14 +112,16 @@ def _request(payload: dict) -> dict:
             _proc.stdin.flush()
             line = _lines.get(timeout=SEGMENT_TIMEOUT)
             if not line:
-                code = _proc.poll()
-                return {"ok": False,
-                        "error": f"工作进程中断（exit={code}），详见 {settings.worker_log.name}"}
+                detail = f"工作进程中断（exit={_proc.poll()}），已加载的引擎需重新加载，详见 {settings.worker_log.name}"
+                _worker_lost(detail)
+                return {"ok": False, "error": detail}
             return json.loads(line)
         except queue.Empty:
             shutdown_worker()
             return {"ok": False, "error": f"工作进程超过 {SEGMENT_TIMEOUT} 秒无响应，已停止，详见 {settings.worker_log.name}"}
         except Exception as e:
+            if not _alive():   # e.g. a broken pipe after the worker crashed
+                _worker_lost(f"工作进程中断，已加载的引擎需重新加载，详见 {settings.worker_log.name}")
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
 
@@ -222,17 +231,20 @@ def text_segment(engine: str, image_path: Path, prompt: str, threshold: float, m
         return {"ok": False, "error": f"文本分割不支持引擎：{engine}"}
     if _engine_state[engine]["status"] != "ready":
         return {"ok": False, "error": f"{engine} 未就绪，请先在分割面板点「加载」"}
-    from .gpu import lease
-    with lease(engine):
-        if _engine_state[engine]['status'] != 'ready':
-            loaded = _request({'cmd': 'load', 'engine': engine})
-            if not loaded.get('ok'):
-                return loaded
-            _engine_state[engine] = loaded.get('engines', {}).get(engine, {'status': 'ready', 'detail': ''})
-        return _request({"cmd": "text_segment", "engine": engine, "image": str(image_path),
-                         "prompt": prompt, "threshold": threshold, "max_results": max_results,
-                         "boxes": boxes or [], "preprocess": preprocess, "invert": invert,
-                         "tiling": tiling})
+    from .gpu import Busy, lease
+    try:   # only acquiring the lease raises Busy
+        with lease(engine, timeout=GPU_WAIT):
+            if _engine_state[engine]['status'] != 'ready':
+                loaded = _request({'cmd': 'load', 'engine': engine})
+                if not loaded.get('ok'):
+                    return loaded
+                _engine_state[engine] = loaded.get('engines', {}).get(engine, {'status': 'ready', 'detail': ''})
+            return _request({"cmd": "text_segment", "engine": engine, "image": str(image_path),
+                             "prompt": prompt, "threshold": threshold, "max_results": max_results,
+                             "boxes": boxes or [], "preprocess": preprocess, "invert": invert,
+                             "tiling": tiling})
+    except Busy as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def preprocess_image(image_path: Path, mode: str, invert: bool, out_path: Path) -> dict:

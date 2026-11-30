@@ -152,6 +152,12 @@ def _scan(db: Session, *, stone_id: str | None, additions_only: bool, publish_ar
             physical.add(_resource_identity(settings.assets_root / asset.relpath))
         except Exception:
             pass
+    # Hashing large originals takes minutes. It happens before any write so the database
+    # write lock is held only for the short insert/commit phase at the end, not the scan.
+    # (The session has autoflush off: attribute changes below stay in memory until then.)
+    pending_versions: list[dict] = []
+    additions: list[tuple] = []
+    media_by_stone: dict[str, list] = {}
     for asset in ([] if additions_only else registered):
         try:
             path = settings.assets_root / asset.relpath
@@ -185,8 +191,7 @@ def _scan(db: Session, *, stone_id: str | None, additions_only: bool, publish_ar
         if (asset.sha256 and sha != asset.sha256) or size != asset.bytes:
             report["changed_files"].append(asset.id)
             # Keep the original file snapshot and all geometry. Register the change for review.
-            db.execute(text('INSERT INTO asset_versions(asset_id,payload,created_at) SELECT :id,:payload,:created WHERE NOT EXISTS (SELECT 1 FROM asset_versions WHERE asset_id=:id AND payload=:payload)'),
-                       {"id":asset.id,"payload":json.dumps({"kind":"replacement-pending","relpath":asset.relpath,"sha256":sha},ensure_ascii=False),"created":datetime.now().isoformat()})
+            pending_versions.append({"id":asset.id,"payload":json.dumps({"kind":"replacement-pending","relpath":asset.relpath,"sha256":sha},ensure_ascii=False),"created":datetime.now().isoformat()})
             continue
         asset.sha256 = sha
         asset.missing = False
@@ -197,7 +202,7 @@ def _scan(db: Session, *, stone_id: str | None, additions_only: bool, publish_ar
         if not directory.resolve().is_relative_to(settings.assets_root.resolve()):
             continue
         from .catalogue import decode
-        media = list(decode((stone.archive or {}).get('media'), []))
+        media = media_by_stone[stone.id] = list(decode((stone.archive or {}).get('media'), []))
         archive_paths = {directory / item[key] for item in media for key in ('file', 'original') if item.get(key)}
         if (stone.archive or {}).get('rubbing'):
             archive_paths.add(directory / stone.archive['rubbing'])
@@ -209,7 +214,6 @@ def _scan(db: Session, *, stone_id: str | None, additions_only: bool, publish_ar
                 archive_physical.add(_resource_identity(old_path))
             except Exception:
                 pass
-        published = False
         for kind, path in files_by_stone.get(stone.id, []):
             rel = path.relative_to(settings.assets_root).as_posix()
             if rel in seen:
@@ -235,24 +239,34 @@ def _scan(db: Session, *, stone_id: str | None, additions_only: bool, publish_ar
             except (OSError, ValueError) as exc:
                 report['skipped'].append({'file': rel, 'reason': str(exc)})
                 continue
+            publish = publish_archive and kind in TWO_D_KINDS and identity not in archive_physical
             asset = Asset(stone_id=stone.id,kind=kind,filename=path.name,relpath=rel,bytes=size,
                           width=width,height=height,fmt=fmt,sha256=sha,source_root='research',
                           extra={} if kind in TWO_D_KINDS else _model_extra(path))
-            db.add(asset)
-            db.flush()
+            additions.append((stone, directory, asset, path, publish))
             physical.add(identity)
-            seen.add(rel);report["assets_added"] += 1
-            report['added'].append({'stone_id': stone.id, 'asset_id': asset.id, 'filename': path.name})
-            if publish_archive and kind in TWO_D_KINDS and identity not in archive_physical:
-                media.append({'id': f'asset-{asset.id}', 'asset_id': asset.id, 'kind': kind,
-                              'version': '本地新增拓片' if kind == 'rubbing' else '本地新增照片',
-                              'label': path.stem, 'file': path.relative_to(directory).as_posix(),
-                              'original_name': path.name, 'bytes': size, 'image_size': [width, height]})
+            seen.add(rel)
+            if publish:
                 archive_physical.add(identity)
-                report['archive_added'] += 1
-                published = True
-        if published:
-            stone.archive = {**(stone.archive or {}), 'media': media}
+    # Write phase: everything below is quick database work.
+    for params in pending_versions:
+        db.execute(text('INSERT INTO asset_versions(asset_id,payload,created_at) SELECT :id,:payload,:created WHERE NOT EXISTS (SELECT 1 FROM asset_versions WHERE asset_id=:id AND payload=:payload)'), params)
+    db.add_all([asset for _, _, asset, _, _ in additions])
+    db.flush()
+    published = set()
+    for stone, directory, asset, path, publish in additions:
+        report["assets_added"] += 1
+        report['added'].append({'stone_id': stone.id, 'asset_id': asset.id, 'filename': path.name})
+        if publish:
+            media_by_stone[stone.id].append({'id': f'asset-{asset.id}', 'asset_id': asset.id, 'kind': asset.kind,
+                                             'version': '本地新增拓片' if asset.kind == 'rubbing' else '本地新增照片',
+                                             'label': path.stem, 'file': path.relative_to(directory).as_posix(),
+                                             'original_name': path.name, 'bytes': asset.bytes, 'image_size': [asset.width, asset.height]})
+            report['archive_added'] += 1
+            published.add(stone.id)
+    for stone in stones:
+        if stone.id in published:
+            stone.archive = {**(stone.archive or {}), 'media': media_by_stone[stone.id]}
     db.commit()
     report["duration_ms"] = int((time.perf_counter() - t0) * 1000)
     return report

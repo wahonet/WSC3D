@@ -8,9 +8,13 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import logging
+import secrets
+import socket
 import traceback
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import APP_NAME, APP_VERSION, settings
-from .db import Base, SessionLocal, engine
+from .db import Base, SessionLocal, checkpoint, engine
 from .migrations import migrate
 from .routers import api
 from .routers.archive import router as archive_api, files as archive_files
@@ -71,6 +75,11 @@ async def run_lifespan(_: FastAPI):
         segment.shutdown_worker()
         library.shutdown_workers()
         local_llm.stop(ollama)
+        retrieval.close()
+        try:
+            checkpoint()
+        except Exception:
+            log.exception("数据库日志回写失败；请连同 stonelab.db-wal 一起复制 data 目录")
 
 
 @asynccontextmanager
@@ -114,13 +123,59 @@ app.include_router(archive_api)
 app.include_router(archive_files)
 
 
+_host_names = {"localhost", "testserver", *(n.lower() for n in settings.allowed_hosts)}   # testserver: Starlette TestClient
+_host_names |= {socket.gethostname().lower(), socket.gethostname().lower() + ".local"}
+
+
+def host_allowed(host: str) -> bool:
+    """Reject DNS-rebinding requests: a foreign domain resolving to this machine must not reach the API."""
+    host = host.strip().lower()
+    name = host[1:host.find("]")] if host.startswith("[") and "]" in host else host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    name = name.rstrip(".")
+    if not name:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    if name in _host_names:
+        return True
+    try:   # a venue address configured by name, e.g. http://wsc-museum.local
+        return urlsplit(creative_themes.venue().get("base_url") or "").hostname == name
+    except Exception:
+        log.exception("读取场馆地址失败")
+        return False
+
+
+class TrustedHost:
+    """Plain ASGI middleware, so large model and image files keep streaming untouched."""
+
+    def __init__(self, application):
+        self.app = application
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            host = next((v.decode("latin-1") for k, v in scope["headers"] if k == b"host"), "")
+            if not host_allowed(host):
+                response = JSONResponse(status_code=400, content={
+                    "detail": "不受信任的访问地址；请用本机 IP 或计算机名访问，或在环境变量 STONELAB_ALLOWED_HOSTS 中登记域名"})
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(TrustedHost)
+
+
 @app.exception_handler(Exception)
 async def _unhandled(request: Request, exc: Exception):
     if isinstance(exc, HTTPException):
         raise exc
-    log.error("未处理异常 %s %s\n%s", request.method, request.url.path, traceback.format_exc())
-    return JSONResponse(status_code=500,
-                        content={"detail": f"服务器内部错误：{type(exc).__name__}: {exc}"})
+    ref = secrets.token_hex(4)
+    log.error("未处理异常 [%s] %s %s\n%s", ref, request.method, request.url.path, traceback.format_exc())
+    # Exception text can contain local paths and internals; keep it in the log only.
+    return JSONResponse(status_code=500, content={"detail": f"服务器内部错误（编号 {ref}），详情见 logs/platform.log"})
 
 
 # ---------------------------------------------------------------- 托管前端构建产物（可选）

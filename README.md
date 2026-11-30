@@ -110,7 +110,9 @@ Ben Margatroid 10月12日于嘉祥
 
 ### 工作台登录
 
-点击右上角登录入口，账号为 `admin`，密码由环境变量 `WSC_WORKSPACE_PASSWORD` 指定。未设置时使用内置默认密码，仅适合本机试用；**局域网部署前务必设置该变量**，并让启动、停止和命令行工具使用同一设置。平台重启后会话失效；同一设备连续输错 5 次需等待 60 秒。
+点击右上角登录入口，账号为 `admin`，密码由环境变量 `WSC_WORKSPACE_PASSWORD` 指定。未设置时使用内置默认密码，只允许本机模式使用；**局域网模式要求不少于 8 位的口令，否则拒绝启动**。在每台电脑上执行一次 `setx WSC_WORKSPACE_PASSWORD "你的口令"`，重新打开启动入口即可；启动、停止和命令行工具会读取同一设置。平台重启后会话失效；同一设备连续输错 5 次需等待 60 秒。
+
+局域网模式下，访客只能读取公开展示所需的内容：源 PDF 与扩展文献原件、模型与服务配置、分割预处理等接口需要登录。平台只接受以 IP 地址、`localhost` 或本机计算机名访问；如需用域名访问，请在环境变量 `STONELAB_ALLOWED_HOSTS` 中登记（逗号分隔），电子文创中配置的场馆地址会自动放行。
 
 ## 项目结构
 
@@ -163,6 +165,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run.ps1 tests/test_geo
 
 ### 数据与存储约定
 
+- **数据库文件与复制。** 研究库使用 SQLite WAL 模式，长时间读取不再阻塞保存。正常停止平台后，`data/` 下只剩 `stonelab.db` 一个文件，可直接复制。如果平台异常退出，旁边会留下 `stonelab.db-wal`：复制时要连同它一起复制；用备份覆盖 `stonelab.db` 前，要先删除旁边的 `-wal`、`-shm` 文件。
+- **结构迁移。** 统一库的结构或数据修改写在 `src/backend/app/migrations.py` 的 `UNIFIED_STEPS` 中，每条只执行一次，记录在 `unified_migrations` 表。有待执行的迁移时，启动前会先自动备份到 `data/backups/pre-migrate-*.db`，只保留最近 3 份。
 - **研究库优先经平台 API 修改。** 直接改库的维护工具（如 `tools/cleanup_duplicate_structure.py`）默认只输出计划；加 `--apply` 前须停止平台，执行时会先备份到 `data/backups/`。
 - **原图无损收纳。** `tools/compact_resources.py` 把 TIFF 原图按文物收纳进 `runtime/resource-packs`（逐个校验后才移除散文件），`--restore` 可完整还原。资源包与 `versions/` 底图快照是必须保留的资料，不能当作缓存删除。
 - **存储清理分档执行。** `tools/storage_cleanup.py` 的每一档都根据当前磁盘状态重新规划，并在 `data/reports/storage-cleanup-20261004/` 记录清单与日志。归档类操作先校验再移除原文件，并提供对应的还原命令。涉及 `resources/` 的档位须先停止平台。执行前先运行 `python tools/storage_cleanup.py status`，并阅读 [`tools/storage_cleanup.md`](tools/storage_cleanup.md)。
@@ -177,7 +181,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run.ps1 tests/test_geo
 | 场景 | 做法 |
 | --- | --- |
 | 局域网 / 场馆部署 | 用局域网入口启动并设置 `WSC_WORKSPACE_PASSWORD`；首次启用需确认 Windows 防火墙。自助屏与大屏启动脚本可在“电子文创 → 场馆与现场”下载 |
-| 迁移到新电脑 | 停止平台后复制整个项目目录（含 `resources`、`models`、`runtime`、`build`、`data`），在新机双击启动；本机缓存无需复制 |
+| 迁移到新电脑 | 停止平台后复制整个项目目录（含 `resources`、`models`、`runtime`、`build`、`data`），在新机双击启动；本机缓存无需复制。工作台口令保存在 Windows 账户里，不随目录复制，需要局域网模式时在新机重新执行 `setx` |
 | 离线副本交接研究成果 | `tools/导出研究交接包.bat` → `tools/导入研究交接包.bat`，按生成顺序接力导入；导入前自动备份到 `data/backups/handover-*` |
 | 备份 | 交接包不能代替完整备份；复制完整项目前应先正常停止平台 |
 | 日志 | `logs/platform.log`（平台）、`logs/segmentation.log`（分割） |
@@ -191,4 +195,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run.ps1 tests/test_geo
 | 修改前端后仍是旧页面 | 运行 `tools/构建前端.bat` 后按 Ctrl+F5；开发期间改用前端开发模式 |
 | 保存文段或布局时提示冲突 | 保留当前调整，读取最新版本后重新核对提交 |
 | 局域网设备无法访问 | 核对主机 IPv4、是否以局域网模式启动及防火墙设置 |
+| 局域网启动提示口令未设置或少于 8 位 | 执行 `setx WSC_WORKSPACE_PASSWORD "你的口令"`，关闭窗口后重新双击局域网入口 |
+| 页面提示“不受信任的访问地址” | 改用 IP 或计算机名访问，或把所用域名加入环境变量 `STONELAB_ALLOWED_HOSTS` |
 | 换机后模型或在线服务不可用 | 核对模型与运行包完整性、显卡驱动，并重新填写在线服务密钥 |

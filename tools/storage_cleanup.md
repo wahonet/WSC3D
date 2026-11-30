@@ -51,3 +51,24 @@ python tools/storage_cleanup.py rollback-tier2   # 仅在需要撤销档2时
 - 档4后若要用 `tools/research` 续做/复核 rear46 一轮，部分审计脚本会打开已删除的 cutout PNG，需先按 `cutouts.json` 重建。
 - 档5后续做该轮时，把对应 zip 解压回 run 目录即可（成员路径为 `native-proposals/<文件名>`）。
 - README 中提到的 `data/backups/multiversion-20261002/stonelab-before.db` 在档6后不再存在。
+
+## 档8—11（2026-10-11）
+
+**状态：档8、9、10 已完成；档11 待停平台后执行。** 档8—10 全部为“校验后打包”，可按原字节、原修改时间还原；规划可先用 `--dry-run` 查看。归档索引 `archives.json`、成员清单 `<tier>-<zip名>-members.jsonl`（含 SHA256、字节数、mtime）均在报告目录。
+
+| 档 | 内容 | 实际 | 还原 |
+|---|---|---|---|
+| tier8 | rear46 一轮全部逐对象 `frames/*.json` 与 `accepted/*.json` → `rear46-execution-20261003/object-records-1.zip` | 13,118 个 / 86.4 MiB → 37.6 MiB | `unpack-tier8` |
+| tier9 | `multiversion-20261002/{native-triage,alignment-proposals,foreground-proposals}` 中未被引用者 → `proposal-dirs-unreferenced-1.zip`（4 张被引用的 triage JPG 保留原处） | 213 个 / 2.1 MiB | `unpack-tier9` |
+| tier10 | 删除 src/tools/tests 下 `__pycache__`、`.pytest_cache`；`tmp/` 中除 `wsc-check-backup`、`recovery` 外全部及 `output/`、`homepage-mockups/` 打包为 `data/archive/workspace-scratch-1.zip`（不删除） | 缓存 65 个（执行前扫描数；清单被重跑覆盖）；归档 108 个 / 57.9 MiB | `unpack-tier10` |
+| tier11 | 仅在不可变区内把字节相同的文件改为 NTFS 硬链接：`resources/stones` + `related-objects` 一组，research 一组；不跨区、不碰 `versions/` 快照，仅限图片/PDF/视频/模型格式。须停平台（取工作区锁） | 预计 12 个 / 88 MiB | `unlink-tier11` |
+
+判断依据（档8）：平台运行时不读取这些文件——后端无任何路由或服务引用 research 目录或 `segmentation.proposal`/`pixel_frame_record`；前端只用数据库内联的 `segmentation.pixel_frame`。数据库与文件逐条核对一致：5,279 个 accepted 掩膜、5,830 个多边形与请求参数、5,624 个像素帧完全相同。数据库中 5,279 条 proposal 路径均可在 zip 中按同一相对路径找到（分隔符为 `/`）。执行后实测平台石刻标注、缩略图、预览与 SHA 核验原像素帧接口均为 200。
+
+不做的重复文件（约 3.3 GiB）：`authoring/reconstruction/*/inputs` 与原图（1.7 GB）、`versions/` 快照与原图（1.16 GB）、`courtyard` 与 `courtyard-entrance` 的 .blend/.glb（450 MB）。这些副本是有意保持独立的：authoring 工具与 Blender 会原地写图，资源管理器“替换文件”也是原地覆盖，硬链接会让改动同时落到原图或快照上，平台随即以原图 SHA 不符拒绝原像素帧。
+
+注意：
+- 续做 rear46 一轮或运行 `tools/research` 中发布/复核脚本前，先 `python tools/storage_cleanup.py unpack-tier8`；该轮帧记录中的 `crop_path`/`source_file`/`working_path` 仍是迁移前的 `F:/wsc-unified/...` 绝对路径，标注 6004、6006 的 `pixel_frame_record` 也是，续做前需改为相对路径。
+- `src/frontend/node_modules` 是指向 `%LOCALAPPDATA%\WSC-Unified\development\...` 的目录联接；`status` 及各档的 `project_files` 用 `os.walk` 统计，会把其中约 1.3 万个文件计入（实际不在本目录）。
+- tier10 首次运行的实际数字见 `log.jsonl`（`progress.json` 中是补删空目录的重跑记录）；`homepage-mockups/` 空目录当时被以其为根目录的 `python -m http.server 8031` 预览进程占用，已于停止该进程后删除。
+- 同日清除 research 下档3/4/8/9 留下的 99 个空目录（`object-extraction/{cutouts,masks}`、`pixel-frames` 等，相关脚本写入前都会 `mkdir`），清单见 `empty-dirs-removed-20261011.txt`。`resources/stones/*/{versions,images/originals}` 下的 485 个空目录保留：其文件已收入资源包，`rollback-tier2` 还原时直接写回原目录、不会新建目录。

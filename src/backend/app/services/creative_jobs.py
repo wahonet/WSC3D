@@ -7,11 +7,13 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import queue
 import re
 import secrets
 import shutil
 import threading
+import time
 from uuid import UUID, uuid4
 
 from PIL import Image
@@ -19,9 +21,12 @@ from . import creative_render as render, creative_store as store, creative_theme
 
 WORK_DAYS, HANDOFF_HOURS, VISITOR_DAYS = 3, 24, 30
 QUEUE_LIMIT, OWNER_PENDING = 12, 2
+SWEEP_SECONDS = 3600
+log = logging.getLogger(__name__)
 _lock = threading.RLock()
 _queue: queue.Queue = queue.Queue()
 _worker = None
+_sweeper = None
 
 
 def digest(value):
@@ -322,8 +327,24 @@ def cleanup():
         store.delete('templates', item['id'])
 
 
+def _sweep():
+    while True:
+        time.sleep(SWEEP_SECONDS)
+        try:
+            with _lock:
+                cleanup()
+        except Exception:
+            log.exception('清理过期访客作品失败')
+
+
 def recover():
+    global _sweeper
     for item in store.records('works'):
         if item['status'] in ('queued', 'rendering'):
             store.save('works', {**item, 'status': 'failed', 'error': '制作被服务重启中断，请重新制作'})
     cleanup()
+    # A venue may run for weeks without a restart; the three-day limit must hold anyway.
+    with _lock:
+        if _sweeper is None or not _sweeper.is_alive():
+            _sweeper = threading.Thread(target=_sweep, daemon=True, name='creative-cleanup')
+            _sweeper.start()

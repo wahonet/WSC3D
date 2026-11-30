@@ -5,6 +5,9 @@ $project=Get-Content -LiteralPath (Join-Path $workspace 'config\project.json') -
 $ruleName='WSC-Local-Network-'+$project.port
 $machineId=(Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid).MachineGuid
 $receiptPath=Join-Path $workspace 'logs\lan-status.json'
+# Weak or default password: skip the firewall prompt; launch_unified.py refuses LAN mode and explains how to set one.
+$password=[Environment]::GetEnvironmentVariable('WSC_WORKSPACE_PASSWORD')
+if(!$Force -and ($null -eq $password -or $password.Length -lt 8)) { exit 0 }
 if(!$Force -and (Test-Path -LiteralPath $receiptPath)) {
     $receipt=Get-Content -LiteralPath $receiptPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if($receipt.machine_id -eq $machineId -and $receipt.rule -eq $ruleName -and $receipt.enabled -eq 'True' -and $receipt.action -eq 'Allow' -and (@($receipt.remote) -join ',') -eq 'LocalSubnet') {

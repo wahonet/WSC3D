@@ -416,34 +416,30 @@ def _alive(engine: str) -> bool:
 
 
 def _ensure_worker(engine: str) -> Optional[str]:
+    """Start the engine's worker if needed; returns an error message or None. Caller holds _locks[engine]."""
     if _alive(engine):
         return None
+    if _procs.get(engine) is not None:
+        log.warning("ocr worker %s exited (exit=%s); restarting", engine, _procs[engine].poll())
+        shutdown_worker(engine)
     py = worker_python(engine)
     if py is None:
         return (f"找不到 {engine} 的 OCR 工作环境；请用项目启动入口校验并准备 runtime/runtime.zip，"
                 f"或设置环境变量 STONELAB_{'OCR' if engine == 'mineru' else 'NDL'}_PYTHON")
     cmd = [py, "-X", "utf8", str(WORKER_SCRIPT), "--engine", engine,
            "--ndl-root", str(settings.ndl_root), "--models-dir", str(settings.ndl_models_dir if engine == "ndl" else settings.mineru_models_dir)]
-    from .process_tree import line_reader, stop_worker
+    from .process_tree import start_worker
     try:
-        logf = settings.ocr_log.open("a", encoding="utf-8")
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logf,
-                                text=True, encoding="utf-8", bufsize=1,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        lines = line_reader(proc)
-        line = lines.get(timeout=OCR_TIMEOUT)
-        boot = json.loads(line) if line.strip() else {"ok": False, "error": "工作进程无输出"}
-        if not boot.get("ok"):
-            proc.kill()
-            return f"OCR 工作进程启动失败：{boot.get('error')}"
-        _procs[engine], _lines[engine], _boot[engine] = proc, lines, boot
-        log.info("ocr worker %s started pid=%s version=%s gpu=%s", engine, proc.pid, boot.get("version"), boot.get("gpu"))
-        return None
-    except queue.Empty:
-        stop_worker(proc)
-        return f"OCR 工作进程启动超过 {OCR_TIMEOUT} 秒无响应，已停止，详见 {settings.ocr_log.name}"
+        proc, lines, boot = start_worker(cmd, settings.ocr_log, OCR_TIMEOUT)
+    except TimeoutError as e:
+        return f"OCR 工作进程{e}，详见 {settings.ocr_log.name}"
+    except RuntimeError as e:
+        return f"OCR 工作进程启动失败：{e}，详见 {settings.ocr_log.name}"
     except Exception as e:
         return f"OCR 工作进程启动失败：{type(e).__name__}: {e}"
+    _procs[engine], _lines[engine], _boot[engine] = proc, lines, boot
+    log.info("ocr worker %s started pid=%s version=%s gpu=%s", engine, proc.pid, boot.get("version"), boot.get("gpu"))
+    return None
 
 
 def _request(engine: str, payload: dict) -> dict:
@@ -495,6 +491,7 @@ def shutdown_worker(engine) -> None:
             except Exception:
                 pass
         _procs[e] = None
+        _boot[e] = {}
 
 
 def workers_status() -> list[dict]:
@@ -536,7 +533,8 @@ def start_job(db: Session, d: Document, engine: str | None, pages: list[int] | N
         eng = engine or ("ndl" if d.script == "classical" else "mineru")
         if eng not in ENGINES:
             raise HTTPException(422, f"未知引擎：{eng}")
-        err = _ensure_worker(eng)
+        with _locks[eng]:   # the same lock as requests, so two callers cannot start two workers
+            err = _ensure_worker(eng)
         if err:
             raise HTTPException(503, err)
         q = db.query(Page).filter(Page.document_id == d.id)

@@ -1,6 +1,6 @@
 """Isolated authentication and file-boundary checks; never opens the research DB."""
 from pathlib import Path
-import json, os, sys, tempfile, unittest
+import dataclasses, json, os, re, sys, tempfile, unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,6 +72,57 @@ class ReconstructionFiles(unittest.TestCase):
         self.assertEqual(listing['cases'], []); self.assertEqual(len(listing['errors']), 1)
         self.data['id'] = 'another-case'; self.write_manifest()
         self.assertEqual(self.client.get('/api/reconstruction/wuliang-test').status_code, 409)
+
+
+class WorkspaceBoundary(unittest.TestCase):
+    """Venue-network hardening: passwords, private reads, Host names and error text."""
+
+    @classmethod
+    def setUpClass(cls):
+        from app import main
+        cls.main = main
+        cls.client = TestClient(main.app)   # no context manager: the lifespan (DB, models) never starts
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.client.close()
+
+    def test_password_policy(self):
+        lan = dataclasses.replace(workspace.settings, host='0.0.0.0')
+        cases = [('127.0.0.1', None, ''), ('127.0.0.1', '', 'x'), ('0.0.0.0', None, 'x'), ('0.0.0.0', 'short', 'x'), ('0.0.0.0', 'long-enough', '')]
+        for host, password, problem in cases:
+            env = {k: v for k, v in os.environ.items() if k != 'WSC_WORKSPACE_PASSWORD'} | ({} if password is None else {'WSC_WORKSPACE_PASSWORD': password})
+            with patch.dict(os.environ, env, clear=True), patch.object(workspace, 'settings', dataclasses.replace(lan, host=host)):
+                self.assertEqual(bool(workspace.password_problem()), bool(problem), (host, password))
+        with patch.dict(os.environ, {'WSC_WORKSPACE_PASSWORD': '123456'}), patch.object(workspace, 'settings', lan):
+            result = self.client.post('/api/workspace/login', json={'username': 'admin', 'password': '123456'})
+            self.assertEqual(result.status_code, 503)
+
+    def test_private_reads_exist_and_require_login(self):
+        routes = {(route.path, method) for route in self.main.app.routes for method in getattr(route, 'methods', ())}
+        for path in workspace._PRIVATE_GETS:
+            self.assertIn((path, 'GET'), routes)
+            url = re.sub(r'\{[^}]+\}', '1', path)
+            self.assertEqual(self.client.get(url).status_code, 401, url)
+        self.assertEqual(self.client.get('/api/workspace/session').status_code, 200)
+        self.assertEqual(self.client.get('/api/health').json()['assets_root'], '')   # not a loopback client
+
+    def test_foreign_host_names_are_rejected(self):
+        for host in ['attacker.example', 'attacker.example:8030', '']:
+            self.assertEqual(self.client.get('/api/workspace/session', headers={'Host': host}).status_code, 400, host)
+        for host in ['127.0.0.1:8030', '192.168.1.20:8030', '[::1]:8030', 'localhost:5175']:
+            self.assertEqual(self.client.get('/api/workspace/session', headers={'Host': host}).status_code, 200, host)
+
+    def test_unhandled_errors_hide_details(self):
+        app = FastAPI(); app.add_exception_handler(Exception, self.main._unhandled)
+
+        @app.get('/boom')
+        def boom():
+            raise RuntimeError(r'C:\secret\path')
+        with self.assertLogs('stonelab', 'ERROR'):
+            result = TestClient(app, raise_server_exceptions=False).get('/boom')
+        self.assertEqual(result.status_code, 500)
+        self.assertNotIn('secret', result.text); self.assertNotIn('RuntimeError', result.text)
 
 
 if __name__ == '__main__':

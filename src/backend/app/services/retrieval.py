@@ -1,7 +1,6 @@
 """Three separate retrieval scopes, with immutable physical-page provenance."""
 from __future__ import annotations
-from contextlib import closing
-from functools import wraps
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import logging
@@ -32,13 +31,50 @@ _dense_complete = threading.Event()
 _stale = threading.Event()
 _watch = None
 _checked = None
+# Searches run concurrently. Two narrower guards replace the former global search lock:
+# the index file cannot be replaced while a search has it open (Windows keeps open files
+# locked), and the shared encoder/reranker models run one inference at a time.
+_index_readers = 0
+_replacing = False
+_index_idle = threading.Condition(_lock)
+_infer_lock = threading.Lock()
+_model_lock = threading.Lock()
 
-def synchronized(fn):
-    @wraps(fn)
-    def call(*args, **kwargs):
+
+@contextmanager
+def reading_index():
+    global _index_readers
+    with _lock:
+        _index_idle.wait_for(lambda: not _replacing, timeout=120)
+        _index_readers += 1
+    try:
+        yield
+    finally:
         with _lock:
-            return fn(*args, **kwargs)
-    return call
+            _index_readers -= 1
+            _index_idle.notify_all()
+
+
+def _replace_index(temporary: Path) -> None:
+    """Swap in a rebuilt index once no search holds the old file. Caller holds _lock."""
+    global _replacing
+    _replacing = True
+    try:
+        if not _index_idle.wait_for(lambda: _index_readers == 0, timeout=120):
+            raise TimeoutError("检索索引仍被查询占用，稍后自动重试")
+        temporary.replace(INDEX)
+    finally:
+        _replacing = False
+        _index_idle.notify_all()
+
+
+def close():
+    """Release the change-watch connection at shutdown."""
+    global _watch
+    with _lock:
+        if _watch is not None:
+            _watch.close()
+            _watch = None
 
 
 def connect():
@@ -196,11 +232,15 @@ def build_index(version=None):
             index.commit()
             count = index.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         with _lock:
-            temp.replace(INDEX)
+            _replace_index(temp)
             _state.update(ready=True, chunks=count, source_version=version, dense_ready=False)
         settings.reports_dir.mkdir(parents=True, exist_ok=True)
         (settings.reports_dir / "index-build-result.json").write_text(json.dumps({"ok": True, "chunks": count, "source_version": version, "invalid_pages": rejected_pages}, ensure_ascii=False, indent=2), encoding="utf-8")
         (settings.data_dir / 'library-quality.json').write_text(json.dumps(quality,ensure_ascii=False,indent=2),encoding='utf-8')
+    except TimeoutError as exc:
+        # Searches kept the old file open; keep serving it and rebuild on the next search.
+        log.warning("Index swap postponed: %s", exc)
+        _stale.set()
     except Exception as exc:
         log.exception("Index build failed")
         # The previous index is served only while a rebuild runs, never after it fails.
@@ -216,11 +256,13 @@ def ensure_index():
     current = _current_version()
     if INDEX.exists():
         try:
-            with _lock, closing(connect()) as db:
+            with reading_index(), closing(connect()) as db:
                 version = db.execute("SELECT value FROM metadata WHERE key='source_version'").fetchone()[0]
-                if version == current:
-                    _state.update(ready=True, source_version=version, chunks=db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
-                    return
+                chunks = db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] if version == current else 0
+            if version == current:
+                with _lock:
+                    _state.update(ready=True, source_version=version, chunks=chunks)
+                return
         except sqlite3.Error:
             pass
     build_index(current)
@@ -249,15 +291,21 @@ def _refresh():
 
 def model():
     global _model
-    if _model is None:
-        import torch
-        torch.set_num_threads(int(model_gateway.load_config().get("embed_threads", 4)))
-        from sentence_transformers import SentenceTransformer
-        _model = SentenceTransformer(str(model_path("bge")), device="cuda" if torch.cuda.is_available() else "cpu", local_files_only=True)
-        if torch.cuda.is_available():
-            _model.half()
-        _model.max_seq_length = 1024
+    with _model_lock:   # the startup vector build and a first question may both ask for it
+        if _model is None:
+            _model = _load_model()
     return _model
+
+
+def _load_model():
+    import torch
+    torch.set_num_threads(int(model_gateway.load_config().get("embed_threads", 4)))
+    from sentence_transformers import SentenceTransformer
+    encoder = SentenceTransformer(str(model_path("bge")), device="cuda" if torch.cuda.is_available() else "cpu", local_files_only=True)
+    if torch.cuda.is_available():
+        encoder.half()
+    encoder.max_seq_length = 1024
+    return encoder
 
 
 def build_dense():
@@ -286,11 +334,13 @@ def build_dense():
                 return
             data.close()
         encoder = model()
-        with closing(connect()) as db:
+        with reading_index(), closing(connect()) as db:
             rows = [dict(r) for r in db.execute("SELECT * FROM chunks ORDER BY id")]
         inputs, parents, scopes = [], [], []
         for row in rows:
-            for passage in embedding_passages.split_document(row["title"], row["text"], encoder.tokenizer, encoder.max_seq_length):
+            with _infer_lock:   # the tokenizer is shared with concurrent question encoding
+                passages = embedding_passages.split_document(row["title"], row["text"], encoder.tokenizer, encoder.max_seq_length)
+            for passage in passages:
                 inputs.append(passage); parents.append(row["id"]); scopes.append(row["scope"])
         _state.update(dense_n=len(inputs), dense_done=0, dense_reused=0)
         values = []
@@ -311,7 +361,8 @@ def build_dense():
                     vectors.append(found[0] if found else None)
                 missing = [i for i, v in enumerate(vectors) if v is None]
                 if missing:
-                    computed = encoder.encode([batch[i] for i in missing], batch_size=8, show_progress_bar=False, convert_to_numpy=True)
+                    with _infer_lock:   # per batch, so questions interleave with a long build
+                        computed = encoder.encode([batch[i] for i in missing], batch_size=8, show_progress_bar=False, convert_to_numpy=True)
                     for i, vector in zip(missing, computed):
                         vectors[i] = np.asarray(vector, dtype=np.float32).tobytes()
                         cache.execute("INSERT OR REPLACE INTO vectors VALUES(?,?,?)", (model_id, hashes[i], vectors[i]))
@@ -398,18 +449,20 @@ def hit(row, score=0):
     return d
 
 
-@synchronized
 def search(query: str, scope="all", limit=8, offsets=None):
-    if _checked is not None and _data_version() != _checked:
-        _stale.set()
-    if _stale.is_set() or not _state["ready"]:
-        start_refresh()
-    if _state['ready'] and not any(_state[key] for key in ("dense_ready", "dense_building", "dense_pending", "refreshing")):
-        # Publish pending state before the worker can be scheduled, while holding
-        # the lock; a first question must not race past vector initialization.
-        _state["dense_pending"] = True
-        _dense_complete.clear()
-        threading.Thread(target=build_dense, daemon=True).start()
+    with _lock:
+        if _checked is not None and _data_version() != _checked:
+            _stale.set()
+        if _stale.is_set() or not _state["ready"]:
+            start_refresh()
+        if _state['ready'] and not any(_state[key] for key in ("dense_ready", "dense_building", "dense_pending", "refreshing")):
+            # Publish pending state before the worker can be scheduled, while holding
+            # the lock; a first question must not race past vector initialization.
+            _state["dense_pending"] = True
+            _dense_complete.clear()
+            threading.Thread(target=build_dense, daemon=True).start()
+        # One consistent vector snapshot for this search, even if a rebuild finishes meanwhile.
+        dense = _dense if _state["dense_ready"] else None
     offsets = offsets or {}
     terms = keywords(query)
     groups = []
@@ -455,9 +508,11 @@ def search(query: str, scope="all", limit=8, offsets=None):
     if not INDEX.exists() or not _state['ready']:
         return {"query": query, "groups": groups + [{"scope": key, "label": label, "count": 0, "items": [], "error": _state['error'] or "检索索引正在准备"} for key, label in [("core", "文献库"), ("extension", "扩展库")]], "aggregate": aggregate, "inventory": inventory}
     query_vector = None
-    if _state["dense_ready"] and _dense is not None:
-        query_vector = model().encode([query], normalize_embeddings=True, show_progress_bar=False)[0]
-    with closing(connect()) as index:
+    if dense is not None:
+        encoder = model()
+        with _infer_lock:
+            query_vector = encoder.encode([query], normalize_embeddings=True, show_progress_bar=False)[0]
+    with reading_index(), closing(connect()) as index:
         for key, label in [("core", "文献库 · 核心10本"), ("extension", "扩展库")]:
             if scope != "all" and key != scope:
                 groups.append({"scope": key, "label": label, "count": 0, "items": [], "excluded": True}); continue
@@ -468,13 +523,13 @@ def search(query: str, scope="all", limit=8, offsets=None):
                       for rank, r in enumerate(lexical, 1)}
             if query_vector is not None:
                 import numpy as np
-                indices = np.flatnonzero(_dense["scopes"] == key)
-                scores = _dense["matrix"][indices] @ query_vector
+                indices = np.flatnonzero(dense["scopes"] == key)
+                scores = dense["matrix"][indices] @ query_vector
                 dense_seen = set()
                 for i in np.argsort(scores)[-40:][::-1]:
                     if scores[i] < 0.3:
                         continue
-                    rid = int(_dense["ids"][indices[i]])
+                    rid = int(dense["ids"][indices[i]])
                     if rid in dense_seen:
                         continue
                     dense_seen.add(rid)
@@ -488,7 +543,7 @@ def search(query: str, scope="all", limit=8, offsets=None):
                     ranked[rid]["retrieval_methods"].append("vector")
             rows = sorted(ranked.values(), key=lambda r: (-r["score"], r["id"]))
             if query_vector is not None:
-                rows = hybrid_rank.rerank(query, rows)
+                rows = hybrid_rank.rerank(query, rows)   # hybrid_rank serializes its own model
             # One result per physical page for extension chunks; core segments retain precise anchors.
             unique, seen = [], set()
             for r in rows:

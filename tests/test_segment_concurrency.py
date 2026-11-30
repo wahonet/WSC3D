@@ -106,4 +106,69 @@ class SegmentConcurrencyTests(unittest.TestCase):
         self.assertEqual(self.state(), ('', 0, ['original']))
 
 
+CRASHING_WORKER = 'import json, sys\nprint(json.dumps({"ok": True}), flush=True)\nfor line in sys.stdin:\n    sys.exit(3)\n'
+
+
+class WorkerAndGpuTests(unittest.TestCase):
+    """GPU waits are bounded for interactive callers; workers never linger after failures."""
+
+    def script(self, body):
+        path = Path(_temp.name) / f'worker-{abs(hash(body))}.py'
+        path.write_text(body, encoding='utf-8')
+        return path
+
+    def test_interactive_callers_get_busy_instead_of_queueing(self):
+        from app.services import gpu, segment
+        held, release = threading.Event(), threading.Event()
+        def ocr():
+            with gpu.lease('mineru'):
+                held.set(); release.wait(10)
+        with patch.object(gpu, '_make_room'):
+            worker = threading.Thread(target=ocr); worker.start()
+            try:
+                self.assertTrue(held.wait(5))
+                with self.assertRaises(gpu.Busy) as busy, gpu.lease('ollama', timeout=.2):
+                    pass
+                self.assertIn('MinerU', str(busy.exception))
+                with patch.object(segment, 'GPU_WAIT', .2), patch.dict(segment._engine_state, {'sam3': {'status': 'ready', 'detail': ''}}):
+                    result = segment.text_segment('sam3', Path('x.png'), '马', .5, 5)
+                self.assertFalse(result['ok']); self.assertIn('显卡', result['error'])
+            finally:
+                release.set(); worker.join(10)
+            with gpu.lease('ollama', timeout=1):   # free again once the batch ends
+                pass
+
+    def test_failed_starts_stop_the_process(self):
+        from app.services.process_tree import start_worker
+        log = Path(_temp.name) / 'worker.log'
+        cases = [('import json\nprint(json.dumps({"ok": False, "error": "no weights"}), flush=True)\nimport time; time.sleep(30)', RuntimeError, 'no weights'),
+                 ('import time; time.sleep(30)', TimeoutError, '无响应'),
+                 ('print("not json", flush=True)\nimport time; time.sleep(30)', ValueError, '')]
+        for body, error, message in cases:
+            started = []
+            real = __import__('subprocess').Popen
+            def record(*args, **kwargs):
+                started.append(real(*args, **kwargs)); return started[-1]
+            with patch('subprocess.Popen', side_effect=record), self.assertRaises(error) as raised:
+                start_worker([sys.executable, str(self.script(body))], log, 2)
+            self.assertIn(message, str(raised.exception))
+            self.assertIsNotNone(started[0].poll(), body)   # no orphan left behind
+
+    def test_crashed_sam_worker_resets_loaded_engines_and_restarts(self):
+        from app.services import segment
+        with patch.object(segment, 'WORKER_SCRIPT', self.script(CRASHING_WORKER)), \
+             patch.object(segment, 'worker_python', return_value=sys.executable), \
+             patch.dict(segment._engine_state, {e: {'status': 'ready', 'detail': ''} for e in segment.ENGINES}):
+            try:
+                result = segment._request({'cmd': 'status'})
+                self.assertFalse(result['ok']); self.assertIn('中断', result['error'])
+                self.assertTrue(all(state['status'] == 'idle' for state in segment._engine_state.values()))
+                self.assertIn('重新加载', segment._engine_state['sam3']['detail'])
+                with segment._lock:
+                    self.assertIsNone(segment._ensure_worker())   # a fresh worker starts on demand
+                self.assertTrue(segment._alive())
+            finally:
+                segment.shutdown_worker()
+
+
 if __name__ == '__main__': unittest.main(verbosity=2)

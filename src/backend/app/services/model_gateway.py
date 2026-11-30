@@ -27,6 +27,7 @@ PROVIDERS = {
 }
 _lock = threading.RLock()
 _cooldown = {}  # Failed endpoints get a short pause; changing settings retries immediately.
+LOCAL_GPU_WAIT = 20   # seconds a local answer waits for the GPU before reporting it busy
 
 
 def load_config():
@@ -238,9 +239,13 @@ def _chat(cfg, messages, online, test=False):
         body = {'model': cfg['chat_model'], 'messages': messages, 'stream': False, 'think': False,
                 'keep_alive': '5m', 'options': {'temperature': cfg.get('temperature', .2),
                     'num_ctx': int(cfg.get('chat_context_length', 16384)), 'num_predict': 128 if test else 2000}}
-        from .gpu import lease
-        with lease('ollama'):
-            data = _request(cfg['api_base'].removesuffix('/v1'), '/api/chat', body, cfg.get('api_key', ''), 180)
+        from .gpu import Busy, lease
+        try:
+            # A visitor's question must not queue behind a long OCR batch; the evidence list still answers.
+            with lease('ollama', timeout=LOCAL_GPU_WAIT):
+                data = _request(cfg['api_base'].removesuffix('/v1'), '/api/chat', body, cfg.get('api_key', ''), 180)
+        except Busy as exc:
+            raise GatewayError(str(exc)) from None
         answer = (data.get('message') or {}).get('content')
         model, label = cfg['chat_model'], '本地 Ollama'
     if not isinstance(answer, str) or not answer.strip():

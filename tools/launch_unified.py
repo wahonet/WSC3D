@@ -22,9 +22,11 @@ options = parser.parse_args()
 
 if not PYTHON.is_file():
     raise SystemExit(f'找不到项目自带的 Python：{PYTHON}\n请确认整个 wsc-unified 目录（含 runtime 文件夹）已完整复制。')
-if options.lan and not options.stop and os.environ.get('WSC_WORKSPACE_PASSWORD', '123456') in ('', '123456'):
-    print('警告：局域网模式仍在使用默认工作台口令（admin / 123456），同一局域网内的任何设备都能登录并修改研究数据。\n'
-          '建议先停止平台，设置环境变量 WSC_WORKSPACE_PASSWORD 后再以局域网模式启动；停止平台和命令行维护工具也须使用同一口令。', flush=True)
+# 与 src/backend/app/routers/workspace.py 的 LAN_MIN_PASSWORD 一致：平台监听局域网时拒绝弱口令登录。
+if options.lan and not options.stop and len(os.environ.get('WSC_WORKSPACE_PASSWORD', '123456')) < 8:
+    raise SystemExit('未以局域网模式启动：工作台口令未设置或少于 8 位（默认口令 123456 只允许本机使用）。\n'
+                     '请在命令提示符中执行一次  setx WSC_WORKSPACE_PASSWORD "你的口令"  ，关闭本窗口后重新双击局域网启动。\n'
+                     '该设置保存在当前 Windows 账户中，换电脑后需重新执行；停止平台和命令行维护工具会自动使用同一口令。')
 
 def health():
     try:
