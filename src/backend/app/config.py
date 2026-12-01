@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,7 +35,7 @@ RUNTIME = _env_path('WSC_RUNTIME_ROOT', ROOT / 'runtime')
 MODELS = _env_path('WSC_MODELS_ROOT', ROOT / 'models')
 MODEL_REGISTRY = json.loads((ROOT / 'config/models.json').read_text(encoding='utf-8'))
 CACHE = (Path(os.environ['STONELAB_DATA']) / 'cache' if os.environ.get('STONELAB_DATA') else
-         Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'WSC-Unified/cache' /
+         Path(os.environ.get('LOCALAPPDATA') or (Path.home() / 'Library/Caches' if sys.platform == 'darwin' else Path.home())) / 'WSC-Unified/cache' /
          hashlib.sha256(str(ROOT).casefold().encode()).hexdigest()[:16])
 
 def model_path(name: str, field: str = 'directory') -> Path:

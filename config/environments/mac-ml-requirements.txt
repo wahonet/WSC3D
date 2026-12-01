@@ -1,0 +1,8 @@
+# 可选：macOS 上启用语义检索（向量召回与重排）。约 2 GB，按需安装：
+#   ./tools/mac_bootstrap.sh install-ml
+# 模型权重读取 models/bge-m3 与 models/bge-reranker-v2-m3（需另行拷贝）。
+# Apple 芯片上 torch 使用 MPS；SAM 分割、MinerU/NDL OCR、Ollama 依赖 Windows 运行环境，Mac 上不可用。
+torch==2.11.0
+transformers==5.14.0
+sentence-transformers==5.6.0
+safetensors

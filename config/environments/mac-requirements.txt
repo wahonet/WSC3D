@@ -1,0 +1,20 @@
+# macOS 运行平台所需的最小依赖（版本与 Windows 运行环境 main.constraints.txt 一致）。
+# 由 tools/mac_bootstrap.sh 首次启动时安装到 ~/Library/Application Support/WSC-Unified/venv。
+# 语义检索、SAM 分割、OCR、本地大模型等 AI 功能不在此列，见 mac-ml-requirements.txt。
+fastapi==0.135.3
+starlette==1.0.0
+uvicorn==0.44.0
+SQLAlchemy==2.0.52
+pydantic==2.12.5
+pillow==12.2.0
+python-multipart==0.0.26
+requests==2.33.1
+httpx==0.28.1
+psutil==7.2.2
+pypdfium2==5.13.0
+numpy==2.3.5
+opencv-python==4.13.0.92
+qrcode==8.2
+shapely==2.1.2
+ezdxf==1.4.4
+matplotlib==3.10.8
